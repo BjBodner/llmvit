@@ -4,10 +4,15 @@ Language Models as Vision Transformer Backbones.
 A Python package for leveraging pretrained Language Models (LLMs) as vision transformer backbones.
 
 ## Features
-- Use any Hugging Face transformer LLM as a vision backbone.
-- Multiple image embedding strategies, adapted to the word embeddings of the LLM.
-- Configurable and customizable vision encoders.
-- Support for QLoRA fine-tuning and mixed precision training.
+- Use any Hugging Face transformer LLM as a vision backbone
+- Multiple image embedding strategies adapted to LLM word embeddings (KNN, Max, Direct)
+- Two vision encoder types: lightweight Patch Embedding or full Vision Transformer
+- Configurable backbone freezing for efficient fine-tuning
+- Embedding regularization via Gaussian KL divergence loss
+- Built-in support for QLoRA fine-tuning and 4-bit quantization
+- Mixed precision training support
+- Utility functions for datasets, metrics, and model loading
+- Compatible with HuggingFace Trainer ecosystem
 
 ## Installation
 
@@ -23,26 +28,53 @@ cd llmvit
 poetry install
 ```
 
+### Optional Dependencies
+
+For full functionality, install optional dependencies:
+
+```bash
+# For KNN embedder GPU acceleration
+pip install torch-cluster
+
+# For KNN embedder (CPU fallback, included in scipy)
+pip install scipy
+
+# For development and demos
+poetry install --extras dev
+```
+
+**Note:** The KNN embedder requires `scipy` for CPU operation and optionally `torch-cluster` for GPU acceleration. Other embedders work without these dependencies.
+
 ## Quick Start
-Create an LLMVIT model with your LLM of choice and, using a lightweight ViT encoder and a maximum similarity embedder.
+
+Create an LLMVIT model with your LLM of choice, using a Vision Transformer encoder and maximum similarity embedder:
 
 ```python
 from llmvit import LLMVIT, EncoderConfig, EmbedderConfig
 from transformers import AutoModelForSequenceClassification
+import torch
 
 # Initialize base transformer model
-model = AutoModelForSequenceClassification.from_pretrained("bert-base-uncased", num_labels=10)
+model = AutoModelForSequenceClassification.from_pretrained(
+    "bert-base-uncased",
+    num_labels=10
+)
 
 # Configure vision encoder and embedder
 encoder_config = EncoderConfig(
-    img_size=256,
-    patch_size=7,
-    hidden_dim=1024,
-    embed_dim=768
+    type="vit",           # Use Vision Transformer
+    img_size=224,
+    patch_size=16,
+    in_channels=3,
+    hidden_dim=512,
+    embed_dim=768,        # Must match model's embedding dimension
+    num_encoder_layers=4,
+    nhead=8
 )
 
 embedder_config = EmbedderConfig(
-    type="max",
+    type="max",           # Use max similarity embedder
+    similarity_metric="cosine_similarity"
 )
 
 # Create LLMVIT model
@@ -53,33 +85,39 @@ llm_vit = LLMVIT(
 )
 
 # Forward pass
+images = torch.randn(2, 3, 224, 224)  # Batch of 2 RGB images
+labels = torch.tensor([0, 1])          # Class labels
+
 outputs = llm_vit(images, labels)
+loss = outputs["loss"]
+logits = outputs["logits"]
 ```
 
 ## Architecture
 
-The model consists of three main components:
+The model consists of four main components:
 
-1. **Vision Encoder**: Processes images into patch embeddings using a Vision Transformer architecture.
-2. **Embedder**: Maps vision features to the LLM's word embedding space.
-3. **LLM Backbone**: Pre-trained transformer that processes the embedded image features.
+1. **Vision Encoder**: Processes images into patch embeddings using either a simple patch embedding or full Vision Transformer architecture.
+2. **Embedder**: Maps vision features to the LLM's word embedding space using different strategies.
+3. **Image Processor**: Orchestrates the encoding and embedding pipeline.
+4. **LLM Backbone**: Pre-trained transformer that processes the embedded image features.
 
 ## Available Embedders
 
-1. **KNN Embedder**: Maps image features to k-nearest word embeddings with temperature-based weighting.
+1. **KNN Embedder**: Maps each image patch feature to a weighted combination of k-nearest word embeddings. Uses temperature-based softmax weighting for smooth interpolation. Requires `scipy` and optionally `torch-cluster` for GPU acceleration.
 
-2. **Max Embedder**: Selects word embeddings based on maximum similarity.
+2. **Max Embedder**: Selects the most similar word embedding for each image patch based on cosine similarity or other distance metrics. Supports `"cosine_similarity"` (default) or `"cdist"` as similarity metrics.
 
-3. **Direct Embedder**: Simple pass-through embedder.
+3. **Direct Embedder**: Simple pass-through embedder that returns input as-is. Use when image features already match the LLM embedding dimension.
 
 
 ## Available Encoders
 
 LLMVIT supports two types of image encoders:
 
-1. **Patch Encoder**: A convolutional encoder that processes image patches through a single convolutional layer.
+1. **Patch Encoder** (`type="patch_embed"`): A lightweight convolutional encoder that processes image patches through a single convolutional layer with learned positional embeddings and layer normalization. Efficient for resource-constrained scenarios.
 
-2. **Vision Transformer (ViT)**: A full transformer-based encoder that processes image patches through multiple self-attention layers.
+2. **Vision Transformer (ViT)** (`type="vit"`): A full transformer-based encoder with multiple self-attention layers. Processes image patches through a transformer encoder stack, capturing spatial relationships between patches. More computationally expensive but provides richer representations.
 
 
 
@@ -95,7 +133,8 @@ EncoderConfig(
     in_channels=3,          # Number of input channels
     hidden_dim=256,         # Hidden dimension size
     embed_dim=768,          # Output embedding dimension
-    num_encoder_layers=2,   # Number of transformer layers
+    num_encoder_layers=2,   # Number of transformer layers (ViT only)
+    nhead=8,                # Number of attention heads (ViT only)
     dropout=0.0            # Dropout rate
 )
 ```
@@ -106,10 +145,76 @@ EmbedderConfig(
     type="knn",            # Embedder type: "knn", "max", or "direct"
     k=4,                   # Number of nearest neighbors (KNN only)
     temperature=0.1,       # Temperature for softmax (KNN only)
-    similarity_metric="cosine_similarity"  # Similarity metric (Max only)
+    similarity_metric="cosine_similarity"  # Similarity metric (Max only): "cosine_similarity" or "cdist"
 )
 ```
 
+### LLMVIT Configuration
+
+The main LLMVIT class supports additional parameters for fine-tuning control:
+
+```python
+LLMVIT(
+    model,                          # Base HuggingFace transformer model
+    img_processor_config,           # EncoderConfig instance
+    embedder_config,                # EmbedderConfig instance
+    frozen_backbone_steps=-1,       # Steps before unfreezing backbone (-1 = never unfreeze)
+    always_freeze_backbone=False,   # Permanently freeze backbone regardless of steps
+    criterion=nn.CrossEntropyLoss(), # Loss function
+    embedding_loss_weight=0.0       # Weight for embedding regularization loss
+)
+```
+
+**Backbone Freezing**: Control LLM fine-tuning with `frozen_backbone_steps` and `always_freeze_backbone`. When frozen, only classifier/score layers are trained, reducing memory usage and computation.
+
+**Embedding Regularization**: Set `embedding_loss_weight > 0` to add Gaussian KL divergence regularization between batch embeddings and model embeddings, encouraging smoother embedding distributions.
+
+## Utility Functions
+
+LLMVIT provides several utility functions for training and evaluation:
+
+### Training Utilities
+
+```python
+from llmvit.utils.train_utils import get_classification_model, DEFAULT_LORA_CFG, DEFAULT_BNB_CFG
+
+# Load a model with QLoRA and quantization
+model = get_classification_model(
+    "distilbert-base-uncased",
+    depth=2,              # Reduce to 2 transformer layers
+    num_classes=10,
+    lora_config=DEFAULT_LORA_CFG,    # LoRA: r=16, α=32, dropout=0.05
+    bnb_config=DEFAULT_BNB_CFG       # 4-bit NF4 quantization
+)
+```
+
+**Default Configurations:**
+- `DEFAULT_LORA_CFG`: r=16, alpha=32, dropout=0.05, targets all linear layers
+- `DEFAULT_BNB_CFG`: 4-bit NF4 quantization with double quantization
+
+### Dataset Loading
+
+```python
+from llmvit.utils.datasets import get_dataset
+
+# Load MNIST with automatic train/eval splits and augmentation
+datasets = get_dataset("MNIST")
+train_dataset = datasets["train"]
+eval_dataset = datasets["eval"]
+```
+
+### Metrics
+
+```python
+from llmvit.utils.metrics import compute_metrics
+
+# Use with HuggingFace Trainer for accuracy computation
+trainer = Trainer(
+    model=model,
+    compute_metrics=compute_metrics,
+    ...
+)
+```
 
 ## Running the Demo
 
@@ -149,19 +254,23 @@ model = LLMVIT(
 ```
 
 The demo uses:
-- QLoRA for efficient fine-tuning.
-- 4-bit quantization with bitsandbytes.
-- Weights & Biases for experiment tracking (disabled by default).
-- HuggingFace's Trainer for training loop management.
+- QLoRA for efficient fine-tuning
+- 4-bit quantization with bitsandbytes
+- Batch size of 1 per device with gradient accumulation of 4 steps (effective batch size: 4)
+- Paged AdamW 32-bit optimizer for memory efficiency
+- Learning rate: 2e-4
+- 3 epochs of training
+- Weights & Biases for experiment tracking (disabled by default)
+- HuggingFace's Trainer for training loop management
 
 You can modify the training arguments in the demo script to adjust:
-- Batch size
-- Learning rate
+- Batch size and gradient accumulation
+- Learning rate and optimizer
 - Number of epochs
-- Optimization settings
-- Logging frequency
+- Evaluation and logging frequency
+- W&B integration
 
-The demo will save the model checkpoints to `./outputs/mnist_vit/
+The demo will save the model checkpoints to `./outputs/mnist_vit/`
 
 
 
